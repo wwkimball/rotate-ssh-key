@@ -1,0 +1,69 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rotate-ssh-key"
+version = "1.3.10"
+description = "Rotate a personal SSH key across a list of OpenSSH hosts"
+readme = "ssh-rotate-docs/README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+rotate-ssh-key = "rotate_ssh_key.client:main"
+
+[project.optional-dependencies]
+dev = [
+    "build>=1.2,<2",
+    "mypy>=1.15,<3",
+    "pip-audit>=2.9,<3",
+    "pre-commit>=4,<5",
+    "pymarkdownlnt>=0.9,<1",
+    "pytest>=8,<10",
+    "pytest-cov>=6,<8",
+    "ruff>=0.12,<1",
+    "twine>=6,<7",
+]
+
+[tool.hatch.build.targets.wheel]
+core-metadata-version = "2.4"
+packages = ["rotate_ssh_key"]
+
+[tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
+only-include = [
+    ".gitignore",
+    ".pre-commit-config.yaml",
+    "pyproject.toml",
+    "rotate_ssh_key",
+    "scripts",
+    "ssh-rotate-docs",
+    "ssh-rotate-keys-test.sh",
+    "ssh-rotate-keys.sh",
+    "tests",
+]
+
+[tool.ruff]
+target-version = "py38"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[tool.mypy]
+files = ["rotate_ssh_key", "tests"]
+check_untyped_defs = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["rotate_ssh_key"]
+
+[tool.pymarkdown.plugins.md013]
+enabled = false
+
+[tool.pymarkdown.plugins.md024]
+siblings_only = true

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+venv="${VENV:-.venv}"
+bin="$(cd "$venv/bin" && pwd)"
+export PATH="$bin:$PATH"
+
+lint() {
+    ruff check .
+    ruff format --check .
+    mypy
+    pymarkdown --config pyproject.toml scan -r ssh-rotate-docs
+    bash -n scripts/quality
+    bash -n ssh-rotate-keys.sh
+    bash -n ssh-rotate-keys-test.sh
+}
+
+case "${1:-check}" in
+    lint) lint ;;
+    check)
+        lint
+        python -m pytest --cov --cov-report=term-missing
+        python -m pip check
+        ;;
+    package)
+        python -m build
+        python -m twine check --strict dist/*
+        ;;
+    audit) python -m pip_audit --skip-editable ;;
+    integration) bash ssh-rotate-keys-test.sh ;;
+    *)
+        echo "Usage: $0 [lint|check|package|audit|integration]" >&2
+        exit 2
+        ;;
+esac

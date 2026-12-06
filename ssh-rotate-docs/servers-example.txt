@@ -1,0 +1,18 @@
+# SSH Server List for Key Rotation
+# Format: username@hostname
+# Empty lines and lines starting with # are ignored
+
+# Web servers
+deploy@web1.example.com
+deploy@web2.example.com
+
+# Database servers
+postgres@db1.internal
+postgres@db2.internal
+
+# Application servers
+appuser@app-prod-01
+appuser@app-prod-02
+
+# Infrastructure
+admin@infra-monitor.company.local
