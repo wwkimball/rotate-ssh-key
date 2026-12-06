@@ -2,7 +2,7 @@
 
 ## Local checks
 
-Use Python 3.10 or later for the development tools, along with Bash and OpenSSH. From the repository root, run the following commands.
+Use Python 3.10 or later for the development tools, along with Bash, OpenSSH, and Node.js for Pyright. From the repository root, run the following commands.
 
 ```bash
 python3 -m venv .venv
@@ -14,10 +14,12 @@ scripts/quality package
 scripts/quality audit
 ```
 
-- `scripts/quality check` runs Ruff lint and format checks, mypy, PyMarkdown, Bash syntax checks, pytest with branch coverage, and `pip check`. Run `ruff check --fix .` and `ruff format .` from the activated environment to apply automatic Python fixes.
+- `scripts/quality check` runs Ruff lint and format checks, Pylint, mypy, Pyright, PyMarkdown, Bash syntax checks, pytest with branch coverage, and `pip check`. Run `ruff check --fix .` and `ruff format .` from the activated environment to apply automatic Python fixes.
 - `scripts/quality package` builds a wheel and source archive in `dist/` and checks their metadata and README with Twine.
 - `scripts/quality audit` checks installed dependencies against the Python advisory service and requires network access.
 - Run `pre-commit install` to run lint checks before each commit.
+
+For VS Code, open this repository as a workspace folder and select `.venv/bin/python` with **Python: Select Interpreter**. Pylance uses the same `pyproject.toml` checks as Pyright.
 
 ## SSH integration test
 

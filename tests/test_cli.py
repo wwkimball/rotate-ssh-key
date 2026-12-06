@@ -9,8 +9,8 @@ import pytest
 from rotate_ssh_key import client
 
 
-@pytest.fixture
-def public_keys(tmp_path: Path) -> tuple[Path, Path]:
+@pytest.fixture(name="public_keys")
+def generate_public_keys(tmp_path: Path) -> tuple[Path, Path]:
     """Generate disposable input keys with OpenSSH."""
     if shutil.which("ssh-keygen") is None:
         pytest.skip("OpenSSH ssh-keygen is required")
@@ -23,7 +23,7 @@ def public_keys(tmp_path: Path) -> tuple[Path, Path]:
 
 
 @pytest.mark.parametrize(
-    ("hosts", "same_key", "status", "message"),
+    "case",
     [
         (
             "deploy@example.com # comment\n\ndeploy@example.com\n",
@@ -40,11 +40,10 @@ def test_dry_run(
     public_keys: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    hosts: str,
-    same_key: bool,
-    status: int,
-    message: str,
+    case: tuple[str, bool, int, str],
 ) -> None:
+    """Check deduplication and rejection of invalid rotation inputs."""
+    hosts, same_key, status, message = case
     hostfile = tmp_path / "hosts"
     hostfile.write_text(hosts)
     old, new = public_keys
@@ -68,5 +67,6 @@ def test_dry_run(
 
 
 def test_worker_is_next_to_client() -> None:
+    """The checkout or installed package must carry the worker source."""
     worker = Path(client.__file__).with_name("remote.py")
-    compile(worker.read_text(), str(worker), "exec")
+    compile(worker.read_text(encoding="utf-8"), str(worker), "exec")

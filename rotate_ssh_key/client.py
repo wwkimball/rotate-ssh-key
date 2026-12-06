@@ -1,3 +1,5 @@
+"""Workstation command for rotating personal SSH keys."""
+
 from __future__ import annotations
 
 import argparse
@@ -11,6 +13,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from typing import Literal, Union, overload
 
 BOOTSTRAP = (
     "import json,sys; a,b,c,d=sys.argv[2].split(); "
@@ -25,18 +28,25 @@ TERMINAL = {
     "cleanup-required",
 }
 
+Key = tuple[Path, str, str]
+KeySelection = Union[Key, Literal["auto"], None]
+TransactionOperation = Literal["start", "status", "new-key", "commit", "abort"]
 
-def log(message):
+
+def log(message: str) -> None:
+    """Send progress to stderr so inventory can use stdout."""
     print(message, file=sys.stderr, flush=True)
 
 
-def fingerprint(path):
+def fingerprint(path: Path) -> str:
+    """Read the fingerprint reported by OpenSSH."""
     return subprocess.check_output(["ssh-keygen", "-lf", str(path)], text=True).split()[
         1
     ]
 
 
-def public_key(path):
+def public_key(path: Path) -> tuple[str, str]:
+    """Validate one public key line and return it with its fingerprint."""
     lines = path.read_text().splitlines()
     if len(lines) != 1 or not re.fullmatch(
         r"[\w@.+-]+ [A-Za-z0-9+/]+=*(?: [^\x00-\x1f]*)?", lines[0]
@@ -45,12 +55,15 @@ def public_key(path):
     return lines[0], fingerprint(path)
 
 
-def identity(path, expected, required):
+def identity(path: Path, expected: str, required: bool) -> Path:
+    """Find the private identity or use a key loaded in the agent."""
     private = path.with_suffix("") if path.suffix == ".pub" else path
     if private != path and private.is_file() and fingerprint(private) == expected:
         return private
     if required:
-        agent = subprocess.run(["ssh-add", "-l"], capture_output=True, text=True)
+        agent = subprocess.run(
+            ["ssh-add", "-l"], check=False, capture_output=True, text=True
+        )
         if not any(expected in row.split() for row in agent.stdout.splitlines()):
             raise ValueError(
                 f"No matching private identity or loaded agent key for {path}"
@@ -58,8 +71,12 @@ def identity(path, expected, required):
     return path
 
 
-class Host:
-    def __init__(self, target, args, old, new, source):
+class Host:  # pylint: disable=too-many-instance-attributes
+    """Coordinate one rotation transaction and track its verified identities."""
+
+    def __init__(
+        self, target: str, args: argparse.Namespace, old: Key, new: Key, source: str
+    ) -> None:
         self.target = target
         self.user = target.split("@", 1)[0]
         self.args = args
@@ -70,7 +87,14 @@ class Host:
         self.preferred = (old, new)
         self.remote_started = False
 
-    def ssh(self, remote, key=None, payload=None, proof=False):
+    def ssh(
+        self,
+        remote: str,
+        key: Key | None = None,
+        payload: str | None = None,
+        proof: bool = False,
+    ) -> tuple[str, str]:
+        """Run an isolated SSH command and classify the authentication result."""
         argv = [
             "ssh",
             "-F",
@@ -88,7 +112,8 @@ class Host:
         ]
         if self.args.known_hosts:
             argv += ["-o", f"UserKnownHostsFile={self.args.known_hosts}"]
-        if key:
+        key_fp = key[1] if key is not None else None
+        if key is not None:
             argv += [
                 "-o",
                 f"ConnectTimeout={self.args.timeout}",
@@ -112,16 +137,17 @@ class Host:
             result = subprocess.run(
                 argv + [self.target, remote],
                 input=payload or "",
+                check=False,
                 capture_output=True,
                 text=True,
-                timeout=self.args.timeout if key else None,
+                timeout=self.args.timeout if key is not None else None,
             )
         except subprocess.TimeoutExpired:
-            log(f"{self.target}: {key[1]} timed out")
+            log(f"{self.target}: {key_fp or 'password authentication'} timed out")
             return "timeout", ""
         if result.returncode == 0:
             if proof and not any(
-                "Server accepts key:" in line and key[1] in line.split()
+                "Server accepts key:" in line and key_fp in line.split()
                 for line in result.stderr.splitlines()
             ):
                 return "unproven identity", result.stderr
@@ -134,7 +160,7 @@ class Host:
             return "host-key failure", detail
         if result.returncode == 255 and "Permission denied (" in detail:
             if not proof or any(
-                "Offering public key:" in line and key[1] in line.split()
+                "Offering public key:" in line and key_fp in line.split()
                 for line in detail.splitlines()
             ):
                 return "rejected", detail
@@ -142,7 +168,8 @@ class Host:
             "transport failure" if result.returncode == 255 else "remote failure"
         ), detail
 
-    def connect(self):
+    def connect(self) -> Key | None:
+        """Choose a working identity or allow interactive password recovery."""
         for key in self.preferred:
             status, detail = self.ssh("true", key)
             if status == "ok":
@@ -162,7 +189,22 @@ class Host:
         )
         return None
 
-    def call(self, operation, selected="auto"):
+    @overload
+    def call(
+        self, operation: Literal["inventory"], selected: KeySelection = "auto"
+    ) -> dict[str, object]: ...
+
+    @overload
+    def call(
+        self, operation: TransactionOperation, selected: KeySelection = "auto"
+    ) -> tuple[str, str]: ...
+
+    def call(
+        self,
+        operation: TransactionOperation | Literal["inventory"],
+        selected: KeySelection = "auto",
+    ) -> dict[str, object] | tuple[str, str]:
+        """Send an operation and the worker source over SSH."""
         key = self.connect() if selected == "auto" else selected
         remote = (
             "sudo -n -- python3 -c "
@@ -186,11 +228,19 @@ class Host:
         if status != "ok":
             raise RuntimeError(f"{operation}: {status}: {raw}")
         result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError(f"{operation}: expected a JSON object from the worker")
         if operation == "inventory":
             return result
-        return result["state"], result["detail"]
+        state, detail = result.get("state"), result.get("detail")
+        if not isinstance(state, str) or not isinstance(detail, str):
+            raise ValueError(f"{operation}: expected state and detail from the worker")
+        return state, detail
 
-    def wait(self, expected, seconds, key="auto"):
+    def wait(
+        self, expected: str, seconds: float, key: KeySelection = "auto"
+    ) -> tuple[str, str]:
+        """Poll the worker for the expected or a terminal state."""
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             try:
@@ -205,7 +255,8 @@ class Host:
             time.sleep(0.2)
         raise RuntimeError(f"Timed out waiting for {expected}")
 
-    def wait_for_new_after_password(self):
+    def wait_for_new_after_password(self) -> tuple[str, str]:
+        """Prove the staged key works after password authentication."""
         end = time.monotonic() + 25
         while time.monotonic() < end:
             status, _ = self.ssh("true", self.new, proof=True)
@@ -214,7 +265,8 @@ class Host:
             time.sleep(2)
         raise RuntimeError("New key did not become available after password setup")
 
-    def rotate(self):
+    def rotate(self) -> tuple[str, str]:
+        """Stage, verify, revoke, and commit the host transaction."""
         key = self.connect()
         self.remote_started = True
         try:
@@ -249,19 +301,32 @@ class Host:
         self.call("commit", self.new)
         return self.wait("committed", 10, self.new)
 
-    def recover(self, error):
+    def recover(self, error: BaseException) -> tuple[str, str]:
+        """Request rollback and verify the outcome."""
         try:
             self.call("abort")
             state, detail = self.wait("rolled-back", 38)
             return state, f"{error}; {detail}"
-        except Exception as recovery_error:
+        # Preserve the original failure if the recovery attempt also fails.
+        except Exception as recovery_error:  # pylint: disable=broad-exception-caught
             return (
                 "recovery-required",
                 f"{error}; rollback status unavailable: {recovery_error}",
             )
 
 
-def local_config(args, hosts, private):
+def _split_managed_config(original: str, start: str, end: str) -> tuple[str, set[str]]:
+    old_entries = set()
+    if start in original:
+        before, existing = original.split(start, 1)
+        managed, after = existing.split(end, 1)
+        old_entries = set(re.findall(r"^Host ([^\n]+)$", managed, re.M))
+        original = before + after
+    return original, old_entries
+
+
+def local_config(hosts: list[str], private: Path) -> None:
+    """Validate and replace the managed identities for verified hosts."""
     if not hosts:
         return
     if private.suffix == ".pub":
@@ -274,12 +339,7 @@ def local_config(args, hosts, private):
         raise RuntimeError("SSH config is a symlink")
     original = path.read_text() if path.exists() else ""
     start, end = "# BEGIN ssh-key-rotation\n", "# END ssh-key-rotation\n"
-    old_entries = set()
-    if start in original:
-        before, existing = original.split(start, 1)
-        managed, after = existing.split(end, 1)
-        old_entries = set(re.findall(r"^Host ([^\n]+)$", managed, re.M))
-        original = before + after
+    original, old_entries = _split_managed_config(original, start, end)
     verified = sorted({h.split("@", 1)[1] for h in hosts})
     if old_entries - set(verified):
         raise RuntimeError(
@@ -316,7 +376,53 @@ def local_config(args, hosts, private):
         Path(temp.name).unlink(missing_ok=True)
 
 
-def main(prog: str | None = None) -> int:
+def _update_agent(old_public: Path, old_fp: str, new: Key) -> None:
+    new_identity, new_fp, _ = new
+    loaded = subprocess.run(
+        ["ssh-add", "-l"], check=False, capture_output=True, text=True
+    ).stdout
+    if not any(new_fp in row.split() for row in loaded.splitlines()):
+        subprocess.run(["ssh-add", str(new_identity)], check=True)
+    loaded = subprocess.check_output(["ssh-add", "-l"], text=True)
+    if not any(new_fp in row.split() for row in loaded.splitlines()):
+        raise RuntimeError("SSH agent did not confirm the new key")
+    if any(old_fp in row.split() for row in loaded.splitlines()):
+        subprocess.run(["ssh-add", "-d", str(old_public)], check=True)
+
+
+def _process_hosts(
+    targets: list[str], args: argparse.Namespace, old: Key, new: Key, source: str
+) -> tuple[list[str], int]:
+    verified = []
+    status_code = 0
+    for target in targets:
+        host = Host(target, args, old, new, source)
+        if args.inventory:
+            try:
+                print(json.dumps({"host": target, **host.call("inventory")}))
+            except (RuntimeError, OSError, ValueError) as err:
+                log(f"{target}: inventory failed: {err}")
+                status_code = 1
+            continue
+        log(f"{target}: transaction {host.token}")
+        try:
+            state, detail = host.rotate()
+        except (RuntimeError, OSError, ValueError, KeyboardInterrupt) as err:
+            state, detail = (
+                host.recover(err) if host.remote_started else ("blocked", str(err))
+            )
+        log(f"{target}: {state}" + (f" ({detail})" if detail else ""))
+        if state == "committed":
+            verified.append(target)
+        else:
+            status_code = max(
+                status_code,
+                3 if state in ("recovery-required", "cleanup-required") else 1,
+            )
+    return verified, status_code
+
+
+def _parse_args(prog: str | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog=prog,
         description="Rotate a personal SSH key on listed hosts",
@@ -362,6 +468,12 @@ def main(prog: str | None = None) -> int:
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 1 <= args.timeout <= 30:
         parser.error("Invalid port or timeout (1–30 seconds)")
+    return args
+
+
+def main(prog: str | None = None) -> int:
+    """Run the requested operation and return its exit code."""
+    args = _parse_args(prog)
     try:
         old_line, old_fp = public_key(args.o)
         new_line, new_fp = public_key(args.n)
@@ -389,47 +501,13 @@ def main(prog: str | None = None) -> int:
             return 0
         old = (identity(args.o, old_fp, True), old_fp, old_line)
         new = (identity(args.n, new_fp, True), new_fp, new_line)
-        source = Path(__file__).with_name("remote.py").read_text()
-        verified = []
-        status_code = 0
-        for target in targets:
-            host = Host(target, args, old, new, source)
-            if args.inventory:
-                try:
-                    print(json.dumps({"host": target, **host.call("inventory")}))
-                except (RuntimeError, OSError, ValueError) as err:
-                    log(f"{target}: inventory failed: {err}")
-                    status_code = 1
-                continue
-            log(f"{target}: transaction {host.token}")
-            try:
-                state, detail = host.rotate()
-            except (RuntimeError, OSError, ValueError, KeyboardInterrupt) as err:
-                state, detail = (
-                    host.recover(err) if host.remote_started else ("blocked", str(err))
-                )
-            log(f"{target}: {state}" + (f" ({detail})" if detail else ""))
-            if state == "committed":
-                verified.append(target)
-            else:
-                status_code = max(
-                    status_code,
-                    3 if state in ("recovery-required", "cleanup-required") else 1,
-                )
+        source = Path(__file__).with_name("remote.py").read_text(encoding="utf-8")
+        verified, status_code = _process_hosts(targets, args, old, new, source)
         try:
             if args.update_ssh_config:
-                local_config(args, verified, new[0])
+                local_config(verified, new[0])
             if args.local_agent and len(verified) == len(targets):
-                loaded = subprocess.run(
-                    ["ssh-add", "-l"], capture_output=True, text=True
-                ).stdout
-                if not any(new_fp in row.split() for row in loaded.splitlines()):
-                    subprocess.run(["ssh-add", str(new[0])], check=True)
-                loaded = subprocess.check_output(["ssh-add", "-l"], text=True)
-                if not any(new_fp in row.split() for row in loaded.splitlines()):
-                    raise RuntimeError("SSH agent did not confirm the new key")
-                if any(old_fp in row.split() for row in loaded.splitlines()):
-                    subprocess.run(["ssh-add", "-d", str(args.o)], check=True)
+                _update_agent(args.o, old_fp, new)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
             log(f"Local finalization: {err}")
             status_code = max(status_code, 2)

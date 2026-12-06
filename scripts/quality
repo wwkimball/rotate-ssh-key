@@ -8,7 +8,9 @@ export PATH="$bin:$PATH"
 lint() {
     ruff check .
     ruff format --check .
+    python -m pylint rotate_ssh_key tests
     mypy
+    python -m pyright --pythonpath "$bin/python"
     pymarkdown --config pyproject.toml scan -r ssh-rotate-docs
     bash -n scripts/quality
     bash -n ssh-rotate-keys.sh

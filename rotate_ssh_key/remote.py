@@ -1,3 +1,5 @@
+"""Linux SSH rotation worker, transmitted as source by the client."""
+
 import base64
 import fcntl
 import json
@@ -22,12 +24,14 @@ SSHD = "/usr/sbin/sshd"
 
 
 def command(*args):
+    """Run a bounded host command and return its output."""
     return subprocess.run(
         args, check=True, capture_output=True, text=True, timeout=12
     ).stdout
 
 
 def atomic(path, data, metadata):
+    """Replace a file with the supplied ownership and permissions."""
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".ssh-rotate-")
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -44,6 +48,7 @@ def atomic(path, data, metadata):
 
 @contextmanager
 def as_user(user):
+    """Temporarily assume the target identity for account-owned file operations."""
     os.setegid(user.pw_gid)
     os.seteuid(user.pw_uid)
     try:
@@ -54,6 +59,7 @@ def as_user(user):
 
 
 def read_file(path):
+    """Read a regular, singly linked file with its ownership and mode."""
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -64,6 +70,7 @@ def read_file(path):
 
 
 def directory(path, uid=0, gid=0, mode=0o700, create=True):
+    """Validate a directory and create it if requested."""
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -78,6 +85,7 @@ def directory(path, uid=0, gid=0, mode=0o700, create=True):
 
 
 def state(tx, status, detail=""):
+    """Persist the status returned on the user's next poll."""
     atomic(
         tx / "state",
         json.dumps({"state": status, "detail": detail}).encode(),
@@ -86,10 +94,12 @@ def state(tx, status, detail=""):
 
 
 def key_rows(data, blob):
+    """Find the authorization or revocation records for a key blob."""
     return [line for line in data.splitlines(keepends=True) if key_match(line, blob)]
 
 
 def key_match(line, blob):
+    """Recognize a blob in a record with optional authorization options."""
     fields = line.split()
     if len(fields) == 1:
         return fields[0] == blob
@@ -125,11 +135,16 @@ def key_match(line, blob):
 
 
 def append(data, row):
+    """Append a record while preserving the line boundary."""
     return data + (b"\n" if data and not data.endswith(b"\n") else b"") + row + b"\n"
 
 
 def endpoint(req, path=CONFIG):
-    criteria = f"user={req['user']},host={req['source']},addr={req['source']},laddr={req['address']},lport={req['port']}"
+    """Read the effective daemon configuration for this connection."""
+    criteria = (
+        f"user={req['user']},host={req['source']},addr={req['source']},"
+        f"laddr={req['address']},lport={req['port']}"
+    )
     return dict(
         line.split(" ", 1)
         for line in command(SSHD, "-T", "-f", str(path), "-C", criteria).splitlines()
@@ -138,6 +153,7 @@ def endpoint(req, path=CONFIG):
 
 
 def reload_service():
+    """Reload the active OpenSSH service through its service manager."""
     for service in ("sshd", "ssh"):
         for manager, check, reload in (
             ("systemctl", ("is-active", "--quiet", service), ("reload", service)),
@@ -155,6 +171,7 @@ def reload_service():
 
 
 def checked_config(config, request):
+    """Validate a candidate and return its effective settings."""
     fd, temp = tempfile.mkstemp(dir=CONFIG.parent, prefix=".ssh-rotate-config-")
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -166,6 +183,7 @@ def checked_config(config, request):
 
 
 def revocation_data(path):
+    """Read and validate a plain-text revocation list."""
     data, _ = read_file(path)
     for line in data.splitlines():
         line = line.strip()
@@ -182,6 +200,7 @@ def revocation_data(path):
 
 
 def wait_marker(tx, marker, seconds):
+    """Wait for acknowledgment or raise on abort or timeout."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if (tx / "abort").exists():
@@ -193,6 +212,7 @@ def wait_marker(tx, marker, seconds):
 
 
 def snapshot(tx, paths, user):
+    """Save the original files and their metadata for rollback."""
     records = []
     for index, path in enumerate(paths):
         if index == 0:
@@ -206,6 +226,7 @@ def snapshot(tx, paths, user):
 
 
 def restore_entry(path, data, metadata):
+    """Restore a file or remove it if previously absent."""
     if metadata is None:
         path.unlink(missing_ok=True)
     else:
@@ -213,6 +234,7 @@ def restore_entry(path, data, metadata):
 
 
 def restore(tx, reload_needed, user):
+    """Restore the snapshot and aggregate errors for recovery reporting."""
     errors = []
     records = json.loads((tx / "snapshot").read_text())
     for index, (name, metadata) in reversed(list(enumerate(records))):
@@ -241,27 +263,13 @@ def restore(tx, reload_needed, user):
     if reload_needed:
         try:
             reload_service()
-        except Exception as err:
+        except (OSError, RuntimeError, subprocess.SubprocessError) as err:
             errors.append(str(err))
     if errors:
         raise RuntimeError("; ".join(errors))
 
 
-def run(tx, req):
-    user = pwd.getpwnam(req["user"])
-    home = Path(user.pw_dir)
-    ssh_dir = home / ".ssh"
-    with as_user(user):
-        if not directory(home, user.pw_uid, user.pw_gid, create=False):
-            raise ValueError("User home does not exist")
-        ssh_dir_exists = directory(ssh_dir, user.pw_uid, user.pw_gid, create=False)
-    auth = ssh_dir / "authorized_keys"
-    old = req["old"].encode()
-    new = req["new"].encode()
-    old_blob, new_blob = old.split()[1], new.split()[1]
-    config, config_meta = read_file(CONFIG)
-    if config_meta is None:
-        raise ValueError("Missing sshd_config")
+def _prepare_config(config, req):
     managed_paths = {str(REVOKED), str(LISTS / "revoked_keys_*"), "none"}
     baseline = endpoint(req).get("revokedkeys", "none")
     if baseline not in managed_paths:
@@ -292,19 +300,10 @@ def run(tx, req):
     effective = checked_config(candidate, req)
     if effective.get("revokedkeys") != str(REVOKED):
         raise ValueError("Effective RevokedKeys is overridden")
-    auth_locations = effective.get("authorizedkeysfile", "").split()
-    if not any(
-        location in (".ssh/authorized_keys", "%h/.ssh/authorized_keys", str(auth))
-        for location in auth_locations
-    ):
-        raise ValueError("Default authorized_keys is not effective for this account")
-    owners = LISTS / "users"
-    created_dirs = [
-        str(path) for path in (LISTS, owners) if not directory(path, create=False)
-    ]
-    if not ssh_dir_exists:
-        created_dirs.append(str(ssh_dir))
-    owner_file = owners / user.pw_name
+    return candidate, effective
+
+
+def _prepare_revocations(owners, owner_file, old, old_blob, new_blob):
     previous = revocation_data(REVOKED)
     if key_rows(previous, new_blob):
         raise ValueError("New key is already listed as revoked")
@@ -327,6 +326,44 @@ def run(tx, req):
     aggregate = b"".join(row + b"\n" for row in dict.fromkeys(aggregate.splitlines()))
     if key_rows(aggregate, new_blob):
         raise ValueError("New key is present in revocation data")
+    return mine, aggregate, legacy
+
+
+# Keep the write ordering and rollback boundary in one place.
+# pylint: disable-next=too-many-locals,too-many-branches,too-many-statements
+def run(tx, req):
+    """Apply the rotation under the host lock and roll back on failure."""
+    user = pwd.getpwnam(req["user"])
+    home = Path(user.pw_dir)
+    ssh_dir = home / ".ssh"
+    with as_user(user):
+        if not directory(home, user.pw_uid, user.pw_gid, create=False):
+            raise ValueError("User home does not exist")
+        ssh_dir_exists = directory(ssh_dir, user.pw_uid, user.pw_gid, create=False)
+    auth = ssh_dir / "authorized_keys"
+    old = req["old"].encode()
+    new = req["new"].encode()
+    old_blob, new_blob = old.split()[1], new.split()[1]
+    config, config_meta = read_file(CONFIG)
+    if config_meta is None:
+        raise ValueError("Missing sshd_config")
+    candidate, effective = _prepare_config(config, req)
+    auth_locations = effective.get("authorizedkeysfile", "").split()
+    if not any(
+        location in (".ssh/authorized_keys", "%h/.ssh/authorized_keys", str(auth))
+        for location in auth_locations
+    ):
+        raise ValueError("Default authorized_keys is not effective for this account")
+    owners = LISTS / "users"
+    created_dirs = [
+        str(path) for path in (LISTS, owners) if not directory(path, create=False)
+    ]
+    if not ssh_dir_exists:
+        created_dirs.append(str(ssh_dir))
+    owner_file = owners / user.pw_name
+    mine, aggregate, legacy = _prepare_revocations(
+        owners, owner_file, old, old_blob, new_blob
+    )
     with as_user(user):
         original, auth_meta = read_file(auth)
     if auth_meta and auth_meta[0] != user.pw_uid:
@@ -376,22 +413,24 @@ def run(tx, req):
             path.unlink()
         atomic(tx / "commit-complete", b"", (0, 0, 0o600))
         state(tx, "finalizing")
-    except Exception as err:
+    except Exception as err:  # pylint: disable=broad-exception-caught
         try:
             restore(tx, reload_needed, user)
-        except Exception as restore_error:
+        except Exception as restore_error:  # pylint: disable=broad-exception-caught
             state(tx, "recovery-required", f"{err}; restore failed: {restore_error}")
         else:
             state(tx, "rolled-back", str(err))
 
 
 def cleanup_transaction(tx):
+    """Discard recovery files after recording the outcome."""
     for path in tx.iterdir():
         if path.name not in ("state", "worker.log"):
             path.unlink()
 
 
 def recover_previous(tx, prior):
+    """Resolve a transaction left behind by an interrupted worker."""
     if (tx / "commit-complete").exists():
         state(tx, "committed", "Recovered a committed transaction")
         cleanup_transaction(tx)
@@ -407,6 +446,7 @@ def recover_previous(tx, prior):
 
 
 def cleanup_staging(req):
+    """Remove recognized legacy staging files for the rotated keys."""
     user = pwd.getpwnam(req["user"])
     home = Path(user.pw_dir)
     with as_user(user):
@@ -438,6 +478,7 @@ def cleanup_staging(req):
 
 
 def worker(tx, req):
+    """Serialize host changes and recover interrupted transactions."""
     try:
         with (ROOT / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -463,11 +504,12 @@ def worker(tx, req):
                     state(
                         tx, "cleanup-required", f"{outcome}, but cleanup failed: {err}"
                     )
-    except Exception as err:
+    except Exception as err:  # pylint: disable=broad-exception-caught
         state(tx, "blocked", str(err))
 
 
 def inventory(req):
+    """Report effective SSH settings and rotation artifacts."""
     user = pwd.getpwnam(req["user"])
     home = Path(user.pw_dir)
     effective = endpoint(req)
@@ -497,6 +539,7 @@ def inventory(req):
 
 
 def puppet_detected():
+    """Check the standard Puppet configuration locations."""
     return any(
         Path(path).exists()
         for path in ("/etc/puppet/puppet.conf", "/etc/puppetlabs/puppet/puppet.conf")
@@ -504,6 +547,7 @@ def puppet_detected():
 
 
 def dispatch(req, source):
+    """Handle one operation from the SSH client."""
     if os.geteuid() != 0 or not re.fullmatch(r"[a-f0-9]{32}", req["id"]):
         raise ValueError("Expected root and a transaction ID")
     if req["op"] == "inventory":
@@ -528,7 +572,8 @@ def dispatch(req, source):
         atomic(tx / "worker.py", source.encode(), (0, 0, 0o600))
         atomic(tx / "request", json.dumps(req).encode(), (0, 0, 0o600))
         with (tx / "worker.log").open("ab") as log:
-            subprocess.Popen(
+            # The worker must keep running after this SSH request exits.
+            subprocess.Popen(  # pylint: disable=consider-using-with
                 [sys.executable, str(tx / "worker.py"), "worker", str(tx)],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -545,6 +590,10 @@ def dispatch(req, source):
     print((tx / "state").read_text())
 
 
-if __name__ == "__main__":
+def _run_detached_worker():
     tx = Path(sys.argv[2])
     worker(tx, json.loads((tx / "request").read_text()))
+
+
+if __name__ == "__main__":
+    _run_detached_worker()

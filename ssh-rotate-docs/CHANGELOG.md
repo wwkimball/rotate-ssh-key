@@ -1,5 +1,25 @@
 # SSH Key Rotation Toolkit - Changelog
 
+## v1.3.12 - 2026-12-06
+
+### Fixed
+
+- Type SSH key selection, transaction responses, and inventory results.
+
+### Added
+
+- Share Pyright and Pylance checks through `pyproject.toml`.
+
+## v1.3.11 - 2026-12-06
+
+### Fixed
+
+- Resolve Pylint findings in the client, worker, and tests.
+
+### Added
+
+- Run Pylint in the local quality checks and pre-commit hook.
+
 ## v1.3.10 - 2026-12-06
 
 ### Added
